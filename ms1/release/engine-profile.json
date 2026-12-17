@@ -1,0 +1,160 @@
+{
+ "environment": {
+  "PAITON_FN_PLE_STATE_PAGES": "1",
+  "PAITON_FN_GDN_STATE_PAGES": "2",
+  "PAITON_Q4_DRAFT_KV": "1",
+  "PAITON_Q4_DFL_NATIVE": "1",
+  "PAITON_Q4_DFL_LIB": "/opt/paiton/q4/dfl",
+  "PAITON_Q4_DFL_SELECT": "0",
+  "PAITON_Q4_DFL_SKIP_HEAD": "1",
+  "PAITON_FN_GDN_ANCHOR": "1",
+  "PAITON_FN_SPEC_STATE_FIX": "1",
+  "PAITON_FN_GDN_PF_NATIVE": "1",
+  "PAITON_FN_GDN_PF_FUSED": "1",
+  "PAITON_FN_MOE_PF_SH1": "2",
+  "PAITON_FN_MOE_PF_GLUE": "1",
+  "PAITON_Q4_PREP_ASYNC_H2D": "1",
+  "PAITON_Q4_DFL_HEAD_INT2": "128",
+  "PAITON_Q4_DFL_HEAD_I8": "1",
+  "PAITON_FN_STEP_PREP_MAX_REQS": "16",
+  "PAITON_FN_META_SHARE": "1",
+  "PAITON_FN_PLE_QSL_PAD": "1",
+  "GPU_MAX_HW_QUEUES": "1",
+  "PAITON_PLUGIN_MODE": "flashnext",
+  "VLLM_DISABLE_PAITON_PLATFORM": "1",
+  "VLLM_ROCM_USE_AITER": "0",
+  "VLLM_ROCM_USE_AITER_UNIFIED_ATTENTION": "0",
+  "VLLM_PLUGINS": "register_paiton_models,paiton_qwen4,paiton_q4_vram_cap,paiton_q4_detok",
+  "PYTORCH_ALLOC_CONF": "max_split_size_mb:64,per_process_memory_fraction:0.95",
+  "PAITON_MOE_GROUPED_PATH": "/opt/paiton/q4/moe-grouped",
+  "PAITON_FN_EXPERT_BACKEND": "native",
+  "PAITON_FN_MOE_GRAPH": "1",
+  "PAITON_FN_MOE_FUSED": "1",
+  "PAITON_FN_ROUTE_PLAN": "1",
+  "PAITON_TP_COLLECTIVE_PATH": "/opt/paiton/q4/tp-collective",
+  "PAITON_Q4_TP_COLLECTIVE": "/opt/paiton/q4/tp-collective",
+  "PAITON_FN_TRUNK1": "1",
+  "PAITON_Q4_HC_NATIVE": "1",
+  "PAITON_Q4_HC": "fp8",
+  "PAITON_FN_MIXERS_PATH": "/opt/paiton/q4/fn-mixers",
+  "PAITON_FN_NATIVE_GDN": "1",
+  "PAITON_FN_NATIVE_QSA": "all",
+  "PAITON_FN_A5": "head",
+  "PAITON_FN_TRUNK_ACT": "bf16",
+  "PAITON_VRAM_HEADROOM_MIB": "1024",
+  "PAITON_FN_NATIVE_PLE_CONV": "1",
+  "PAITON_FN_PLE_PREFILL": "1",
+  "PAITON_Q4_DFL_PF_SKIP": "1",
+  "PAITON_Q4_PF_LM_SKIP": "1",
+  "PAITON_Q4_HOSTPATCH": "1",
+  "PAITON_Q4_TOKSPLIT": "1",
+  "PAITON_FN_PLE_MIXED": "1",
+  "PAITON_FN_GDN_MIXED_PF": "1",
+  "PAITON_Q4_HEADSCREEN": "1",
+  "PAITON_Q4_STEP_GLUE": "2",
+  "PAITON_Q4_DFL_CUT": "0.20",
+  "PAITON_Q4_P3_BUDGET": "64",
+  "PAITON_Q4_P3_LIB": "/opt/paiton/q4/p3/q4_p3_alloc.so",
+  "PAITON_Q4_PLE_HASH": "1",
+  "PAITON_FN_MOE_PF_TOPK_RENORM": "4",
+  "PAITON_FN_MOE_PF_TOPK_SM": "1",
+  "PAITON_Q4_P3_LADDER": "32:4"
+ },
+ "arguments": [
+  "--served-model-name",
+  "qwen4",
+  "--tensor-parallel-size",
+  "1",
+  "--dtype",
+  "bfloat16",
+  "--language-model-only",
+  "--max-model-len",
+  "499712",
+  "--max-num-seqs",
+  "16",
+  "--max-num-batched-tokens",
+  "2048",
+  "--no-enable-prefix-caching",
+  "--gpu-memory-utilization",
+  "0.92",
+  "--tokenizer-mode",
+  "qwen4",
+  "--mamba-ssm-cache-dtype",
+  "float32",
+  "--reasoning-parser",
+  "qwen4",
+  "--enable-auto-tool-choice",
+  "--tool-call-parser",
+  "qwen4",
+  "--seed",
+  "0",
+  "--speculative-config",
+  "{\"method\": \"dflash\", \"model\": \"/opt/paiton/q4/draft\", \"num_speculative_tokens\": 7, \"attention_backend\": \"TRITON_ATTN\", \"num_speculative_tokens_per_batch_size\": [[1, 1, 7], [2, 4, 5], [5, 8, 3]]}"
+ ],
+ "per_weights": {
+  "3bit": {
+   "--speculative-config": "{\"method\": \"dflash\", \"model\": \"/opt/paiton/q4/draft\", \"num_speculative_tokens\": 15, \"attention_backend\": \"TRITON_ATTN\", \"num_speculative_tokens_per_batch_size\": [[1, 1, 7], [2, 4, 5], [5, 16, 3]]}",
+   "--max-model-len": "499712",
+   "env": {
+    "PAITON_FN_STEP_PREP": "1",
+    "PAITON_Q4_TREE": "1",
+    "PAITON_Q4_TREE_MAX_CTX": "0",
+    "PAITON_Q4_COPY16": "1"
+   },
+   "--max-cudagraph-capture-size": "64",
+   "--block-size": "80"
+  },
+  "4bit": {
+   "--speculative-config": "{\"method\": \"dflash\", \"model\": \"/opt/paiton/q4/draft\", \"num_speculative_tokens\": 7, \"attention_backend\": \"TRITON_ATTN\", \"num_speculative_tokens_per_batch_size\": [[1, 1, 7], [2, 16, 3]]}",
+   "--max-model-len": "262144",
+   "--max-cudagraph-capture-size": "64",
+   "env": {
+    "PAITON_FN_STEP_PREP": "1"
+   }
+  },
+  "3bit-lowrefusal": {
+   "--speculative-config": "{\"method\": \"dflash\", \"model\": \"/opt/paiton/q4/draft\", \"num_speculative_tokens\": 15, \"attention_backend\": \"TRITON_ATTN\", \"num_speculative_tokens_per_batch_size\": [[1, 1, 7], [2, 4, 5], [5, 16, 3]]}",
+   "--max-model-len": "499712",
+   "env": {
+    "PAITON_FN_STEP_PREP": "1",
+    "PAITON_Q4_COPY16": "1"
+   },
+   "--max-cudagraph-capture-size": "64",
+   "--block-size": "80"
+  },
+  "4bit-lowrefusal": {
+   "--speculative-config": "{\"method\": \"dflash\", \"model\": \"/opt/paiton/q4/draft\", \"num_speculative_tokens\": 7, \"attention_backend\": \"TRITON_ATTN\", \"num_speculative_tokens_per_batch_size\": [[1, 1, 7], [2, 16, 3]]}",
+   "--max-model-len": "262144",
+   "--max-cudagraph-capture-size": "64",
+   "env": {
+    "PAITON_FN_STEP_PREP": "1"
+   }
+  }
+ },
+ "kv_modes": {
+  "fp8": {
+   "PAITON_FN_QSA_FP8": "tok"
+  },
+  "bf16": {}
+ },
+ "kv_default": "fp8",
+ "max_num_seqs_validated": 16,
+ "kv_default_max_model_len": {
+  "bf16": {
+   "3bit": 262144,
+   "4bit": 131072,
+   "3bit-lowrefusal": 262144,
+   "4bit-lowrefusal": 131072
+  }
+ },
+ "cache_as": {
+  "3bit-lowrefusal": "3bit",
+  "4bit-lowrefusal": "4bit"
+ },
+ "fast_prefill_default": [
+  "3bit",
+  "4bit",
+  "3bit-lowrefusal",
+  "4bit-lowrefusal"
+ ]
+}
