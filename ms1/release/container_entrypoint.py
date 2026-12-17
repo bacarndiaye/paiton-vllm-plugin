@@ -40,7 +40,7 @@ FAST_PREFILL = {
     'set': {'--max-num-batched-tokens': '8192'},
     'environment': {'PAITON_TP_A8': '1', 'PAITON_TP_A8_SH': '1', 'PAITON_Q4_HC_Q8': '1', 'PAITON_HC_Q8_UP': '15', 'PAITON_HC_Q8_CACHE': '2',
                     'PAITON_FN_QSA_ROWS_FAST': '1', 'PAITON_FN_MOE_PREFILL_ROWS': '8192', 'PAITON_FN_GDN_PF_SUB': '1024',
-                    'PYTORCH_ALLOC_CONF': 'max_split_size_mb:256,per_process_memory_fraction:0.98'},
+                    'PYTORCH_ALLOC_CONF': 'max_split_size_mb:256,per_process_memory_fraction:0.95'},
 }
 PREFIX_CACHE = {
     'drop': ['--no-enable-prefix-caching'],
@@ -54,7 +54,7 @@ PREFIX_CACHE = {
 # 19.7 GiB + token embedding 0.95 GiB + the server's processes; --vision adds 1.4-1.5 GiB (2 here, as in the model guide).
 # --low-ram: 4.9 GiB that cannot be reclaimed (processes 3.5 + embedding and staging 1.4); the table's pages in the page
 # cache come on top and are given back under pressure (served at a 16 GiB cap).
-SEATS_PC = 16  # ms1 fork: allow up to 16 concurrent requests with --prefix-cache / --extend-cache (2,176 batched tokens)
+SEATS_PC = 8  # requests at once with --prefix-cache, --extend-cache or the KV pager (gated at 8 to prevent prefill starvation)
 KV_HOST_MAX = 1046528  # the largest context served with --kv-host (gate G3 at 1,044,438 tokens)
 KV_HOST_TOKEN_BYTES = 12364800 / 1104  # host pool bytes per token past the card (3-bit QSA block of 1,104 tokens)
 RAM_GIB = {'pinned': 25.0, 'low-ram': 5.0}
@@ -730,7 +730,8 @@ def main():
                      '--disk-cache-gib')
         if a.kv_host is not None:  # kv_pager.py already accounts for VISION_RESERVE, so --vision + --extend-cache is allowed on ms1
             ap.error('--extend-cache does not run with --kv-host in this release: remove one of the two')
-    # --prefix-cache keeps the exact path unless --fast-prefill is given; ms1 fork also allows explicit --fast-prefill with --extend-cache
+    # --prefix-cache keeps the exact path unless --fast-prefill is given (its 2,132-token chunks failed the answer gate);
+    # the KV pager (--kv-host / --extend-cache) ALWAYS enforces exact prefill (upstream G5 guard: replies changed when blocks moved to host RAM)
     fast_flag = a.fast_prefill  # given by the caller (not the weights' default): the way back is to remove it
     pager = '--kv-host' if a.kv_host is not None else '--extend-cache' if a.extend_cache else pager_env(os.environ)
     a.fast_prefill = a.fast_prefill or (a.weights in fast_default and not a.exact_prefill and not a.prefix_cache
@@ -746,8 +747,8 @@ def main():
             ap.error('--kv-host and --prefix-cache cannot be combined yet: remove one of them')
         if a.kv != 'fp8':  # the host pool pages fp8 token rows only
             ap.error('--kv-host runs with --kv fp8 only (the default): remove --kv bf16 or --kv-host')
-    if fast_flag and a.kv_host is not None:
-        ap.error('--kv-host and --fast-prefill cannot be combined in this release: remove one of them')
+    if fast_flag and pager:
+        ap.error(f'{pager} and --fast-prefill cannot be combined in this release (G5 exactness guard): remove one of them')
     # prefix caching and the KV pager were gated at 8 requests: the 2,132-token step budget holds the drafter rows of 8
     # decoders (more starve a long prompt's prefill), and the pager's card minimum grows with each request (1M at 8)
     seat_flag = '--extend-cache' if a.extend_cache else '--prefix-cache' if a.prefix_cache else pager

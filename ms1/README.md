@@ -1,59 +1,61 @@
-# Paiton `ms1` Fork — Qwen4-35B-A3B optimisé pour Minisforum MS-S1 MAX + Radeon AI PRO R9700
+# Paiton `ms1` Fork — Qwen4-35B-A3B durci pour Minisforum MS-S1 MAX + Radeon AI PRO R9700
 
-Fork ciblé de [`Eliovp-BV/paiton-vllm-plugin`](https://github.com/Eliovp-BV/paiton-vllm-plugin) (image `r2.4`) adapté à la configuration matérielle de `ms1` :
+Fork minimal de [`Eliovp-BV/paiton-vllm-plugin`](https://github.com/Eliovp-BV/paiton-vllm-plugin) (image `r2.4`) adapté à `ms1` (qui sert à la fois les sessions `claude-local` et la prod `tresogo-llm`) :
 
 - **Machine** : Minisforum MS-S1 MAX (AMD Ryzen AI MAX+ 395, 16c/32t, **128 Go RAM unifiée**, Fedora 44 Server)
-- **GPU principal (inférence)** : AMD Radeon AI PRO R9700 (`gfx1201`, 32 Go GDDR6, dédiée headless)
+- **GPU principal (inférence)** : AMD Radeon AI PRO R9700 (`gfx1201`, 32 Go GDDR6, sélectionnée par UUID ROCm)
 - **iGPU présent sur la machine** : AMD Radeon 8060S (`gfx1151`, PCI `1002:1586`)
 
-## Ce que ce fork débloque pour `ms1`
+## Principes de conception (justesse & stabilité prod d'abord)
 
-Par rapport à la configuration `r2.4` standard (`--weights 3bit-lowrefusal --vision --prefix-cache --exact-prefill`), ce fork (`ms1/release/container_entrypoint.py` + `ms1/release/engine-profile.json` + image `localhost/paiton-ms1:r2.4`) apporte :
+Toutes les gardes critiques d'upstream sont **conservées** :
+- **`--exact-prefill` obligatoire avec `--extend-cache`** : garde upstream G5 respectée (évite les divergences constatées avec `--fast-prefill` lors des mouvements vers la RAM hôte, ainsi que la rétention +0,65 GiB avec `--vision`).
+- **Marges VRAM & concurrence upstream intactes** : `--gpu-memory-utilization 0.92`, `PAITON_VRAM_HEADROOM_MIB=1024`, `per_process_memory_fraction:0.95`, `--max-num-seqs 8`, `--prefix-cache-retention-interval 8192`.
+- **`--thinking on` conservé** : la réflexion reste active par défaut.
+- **`--vision` conservé** et **clé API hors git** (`EnvironmentFile=%h/.config/paiton-ms1/api.env`).
 
-1. **Passage sur `--weights 3bit` standard + Draft Tree (`PAITON_Q4_TREE=1`, `PAITON_Q4_TREE_MAX_CTX=0`)** : la variante `3bit-lowrefusal` désactivait le draft tree ; `3bit` standard l'active avec M-RoPE et la vision.
-2. **Déblocage de `--extend-cache ram --host-cache-gib 48` AVEC `--vision`** : `kv_pager.py` réserve déjà `VISION_RESERVE = 2 GiB`, le blocage n'était qu'une garde de release dans `container_entrypoint.py`. Résultat : le pool KV passe de **827 936 tokens (1,66×)** à **4 807 192 tokens (9,62×)** en exploitant 48 Go de RAM hôte pour hiberner les sessions inactives au lieu de préempter/recalculer.
-3. **Déblocage de `PAITON_Q4_COPY16=1` AVEC `--prefix-cache` (`PAITON_MS1_ALLOW_COPY16_PC=1`)** : conserve la fenêtre de copie 16 lignes (15 tokens copiés vérifiés par step) tout en gardant `--block-size 2048` et `--max-num-batched-tokens 2176`, décisif en édition/refactoring de code.
-4. **`--fast-prefill` autorisé avec `--extend-cache`** (tout en gardant `PAITON_FN_QSA_ROWS_FAST` désactivé pour la sûreté du prefix cache) + `--prefix-cache-retention-interval 4096` (au lieu de 8192).
-5. **Récupération de VRAM sur R9700 headless** : `--gpu-memory-utilization 0.96`, `PAITON_VRAM_HEADROOM_MIB=384` (au lieu de 1024) et `per_process_memory_fraction:0.98` (+1,2 GiB de KV sur carte même avec `--vision` et 12 requêtes).
-6. **Concurrence portée jusqu'à 12–16 requêtes (`SEATS_PC = 16`, déployé à `--max-num-seqs 12`)** au lieu du plafond à 8.
-7. **Support natif du dual-GPU `ms1`** : `check_gpu()` laisse passer l'iGPU Strix Halo (`0x1002:0x1586`) sans bind-mount fragile, et `PAITON_API_KEY` est lu depuis un `EnvironmentFile` hors git (`~/.config/paiton-ms1/api.env`).
-8. **Profil DPM `COMPUTE` persistant sur la R9700** (`ms1/scripts/set-r9700-compute.sh` + `r9700-compute.service`).
+## Ce que le fork débloque spécifiquement pour `ms1`
 
-## Benchmarks mesurés sur `ms1` (avant / après)
+1. **Passage sur `--weights 3bit` standard** : active le Draft Tree upstream (`PAITON_Q4_TREE=1`, `PAITON_Q4_TREE_MAX_CTX=0`) avec M-RoPE et vision. *(Note : contrairement à `3bit-lowrefusal`, ce sont les poids standards avec filtres de refus normaux.)*
+2. **`--extend-cache ram --host-cache-gib 48` autorisé avec `--vision`** : `kv_pager.py` réserve déjà `VISION_RESERVE = 2 GiB`, seul l'entrypoint bloquait la combinaison. Le pool KV passe de **827 936 tokens (1,66×)** à **4 711 306 tokens (9,43×)** avec `retention=8192` (~12–13 sessions de 140K en RAM hôte), éliminant les préemptions.
+3. **`PAITON_Q4_COPY16=1` opt-in avec `--prefix-cache` (`PAITON_MS1_ALLOW_COPY16_PC=1`)** : fenêtre de copie 16 lignes (15 tokens copiés vérifiés par step) tout en conservant `block_size=2048` et `max_num_batched_tokens=2176`, validée en justesse sur 4 renommages Go réels et en reprise RAM hôte.
+4. **Tolérance native de l'iGPU Strix Halo (`0x1002:0x1586`)** dans `check_gpu()` (plus besoin de bind-mount manuel sur l'entrypoint).
+5. **Profil DPM `COMPUTE` persistant sur la R9700** ([set-r9700-compute.sh](scripts/set-r9700-compute.sh) + [r9700-compute.service](systemd/r9700-compute.service)).
 
-Script reproductible : [`ms1/bench/bench_code.py`](bench/bench_code.py).
+## Vérification de justesse, reprise RAM hôte et performances (`verify_correctness.py`)
 
-| Scénario | Baseline (`r2.4`, `3bit-lowrefusal`, `exact-prefill`, sans `extend-cache`, sans `tree`, sans `copy16`) | Fork `paiton-ms1:r2.4` (`3bit`, `tree`, `copy16`, `extend-cache 48G`, `fast-prefill`, `12 seqs`, `vision`) | Gain |
-| --- | ---: | ---: | ---: |
-| Capacité KV cache totale | 827 936 tokens (1,66× @ 500K) | **4 807 192 tokens (9,62× @ 500K)** | **×5,8** |
-| Préemptions en prod / stress 900K (6 × 149K) | 1 383 préemptions / 1 364 req en prod | **0 préemption** | **-100 %** |
-| Reprise session 149K après 5 autres sessions (892K cumulés) | Éjection + recalcul (~15,4 s) | **1,69 s (96,4 % cache hit depuis RAM hôte)** | **×9,1** |
-| Édition / copie de code Go (1 req, T=0) | 409,9 tok/s decode (303,6 E2E) | **524,3 tok/s decode (378,1 E2E ; 521,3 E2E au tour 2)** | **+28 %** |
-| Prefill froid 20K tokens (TTFT) | 1,825 s | **1,614 s** | **+13 %** |
-| Decode 20K (1 req) | 415,4 tok/s | **429,1 tok/s** | +3,3 % |
-| Concurrence 12 agents (code Go court) | plafonné à 8 reqs (4 en attente) | **1 157,5 tok/s agrégés** (12 reqs simultanées) | **×1,93 vs 8-way 20K** |
-| Vision multi-images (2 PNG après stress 900K) | 1 image testée OK | **2 images OK (`0,063 s` TTFT, `413,7 tok/s`)** | Validé |
+Exécuté en direct sur `ms1` avec la configuration déployée (`3bit`, `TREE`, `COPY16`, `--exact-prefill`, `--extend-cache ram --host-cache-gib 48`, `--vision`, `--thinking on`, `retention=8192`, `max-num-seqs=8`, `gpu-mem=0.92`, `headroom=1024 MiB`) :
+
+| Test ([bench/verify_correctness.py](bench/verify_correctness.py)) | Résultat | Détails mesurés |
+| --- | --- | --- |
+| **T1a — 138K tokens Go, 5 valeurs + 1ᵉʳ fichier (`thinking=False`)** | **5/5 + fichier OK, identique au caractère près** | Froid `14,10 s` → Cache carte `1,08 s` (`131K` hit) → **Reprise RAM hôte `1,67 s` (`135K` = 98,0 % hit, ×8,4 vs froid)** — log confirmé : `66 in the host pool` |
+| **T1b — 138K tokens Go, 5 valeurs + 1ᵉʳ fichier (`thinking=True`)** | **5/5 + fichier OK, identique au caractère près** | Froid `15,93 s` (`169` tok) → Cache carte `1,48 s` → **Reprise RAM hôte `1,97 s` (`135K` = 98,0 % hit, ×8,1 vs froid, `169` tok identiques)** — log confirmé : `66 in the host pool` |
+| **T2a — Maths + exécution Python de tête (`thinking=True`)** | **4/4 seul, 4/4 en parallèle (8-way)** | `7843*67=525481`, `9157*89=814973`, `sum(i*i,1..16)%97=41`, `sum(i*i,1..22)%97=12` (`0,13–0,28 s`) |
+| **T2b — 4 renommages de vraies fonctions Go (`COPY16`)** | **4/4 seul, 4/4 en parallèle (8-way)** | Décodage mono-req : **`717,5` à `874,8 tok/s`** ; en 8-way : **`241–297 tok/s`** par requête |
+| **T3 — Affamement : prompt 103K pendant 7 décodeurs actifs** | **Aiguille exacte (`needle_ok=True`), pas d'affamement** | TTFT 103K = **`15,31 s`** (~1,3× le temps seul), pendant que les 7 décodeurs tournent à `97–165 tok/s` chacun |
+| **T4 — Vision multi-images (2 PNG après stress 1,5M tokens)** | **OK en `thinking=False` et `thinking=True`** | `0,171 s` (sans réflexion) / `0,309 s` (avec réflexion) |
+| **Stabilité & VRAM après stress complet** | **0 préemption, zéro fuite VRAM** | VRAM au repos après stress : **`30,11 / 31,86 GiB` (`1,75 GiB` libres)**, RAM libre : `43 GiB` |
 
 ## Déploiement sur `ms1`
 
-1. Créer le fichier secret (hors git) sur `ms1` :
+1. Créer le secret hors git sur `ms1` :
    ```bash
    mkdir -p ~/.config/paiton-ms1 && chmod 700 ~/.config/paiton-ms1
    printf 'PAITON_API_KEY=<votre-cle>\n' > ~/.config/paiton-ms1/api.env
    chmod 600 ~/.config/paiton-ms1/api.env
    ```
-2. Cloner et déployer :
+2. Cloner / mettre à jour et déployer :
    ```bash
    git clone https://github.com/bacarndiaye/paiton-vllm-plugin.git /data/projets/paiton-ms1
    /data/projets/paiton-ms1/ms1/scripts/build-and-deploy.sh
    ```
-3. Lancer le benchmark :
+3. Rejouer la vérification de justesse (inclut la reprise RAM hôte et la réflexion) :
    ```bash
    set -a && source ~/.config/paiton-ms1/api.env && set +a
-   python3 /data/projets/paiton-ms1/ms1/bench/bench_code.py --api-key "$PAITON_API_KEY" --stress-long
+   python3 /data/projets/paiton-ms1/ms1/bench/verify_correctness.py --api-key "$PAITON_API_KEY"
    ```
 
-## Note matérielle (pistes suivantes)
+## Limites matérielles de `ms1` (pour référence)
 
-- Le lien PCIe amont de la R9700 sur `ms1` (`00:03.1 → 65:00.0 → 66:04.0 → 68:00.0`) est actuellement négocié en **PCIe 3.0 ×4** (`8.0 GT/s ×4 ≈ 3,1 Go/s`). Passer sur un lien PCIe 4.0 ×4 (~6,3 Go/s) diviserait encore par ~2 les temps de reprise `--extend-cache` (de ~1,7 s vers ~0,9 s sur 149K) et la latence de la table PLE UVA (19,7 Go en RAM hôte).
-- L'iGPU **Radeon 8060S (`gfx1151`)** est toujours libre à 0 % sur `ms1` : en cas de saturation au-delà de 12 agents simultanés, un 2ᵉ worker (`vLLM ROCm gfx1151` ou `llama.cpp`) derrière un routeur sticky-prefix peut absorber le surplus.
+- **PCIe Gen3 ×4 (`8.0 GT/s ×4`)** : vient du port chipset de l'ESP4B — non corrigeable par configuration logicielle, uniquement matériellement en déplaçant la R9700 sur le slot interne Gen4.
+- **Radeon 8060S (`gfx1151`)** : les binaires natifs de Paiton (`/opt/paiton/q4/*.so`) étant compilés uniquement pour `gfx1201`, la 8060S ne peut pas partager le moteur ni le KV cache de Paiton ; l'exploiter demanderait un second moteur indépendant avec son propre cache.
