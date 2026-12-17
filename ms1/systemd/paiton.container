@@ -1,5 +1,5 @@
 # Paiton ms1 fork (r2.4) — config durcie :
-#   - 3bit standard + Draft Tree (PAITON_Q4_TREE=1) + COPY16 verifie (PAITON_MS1_ALLOW_COPY16_PC=1)
+#   - 3bit-lowrefusal (non censure) + Draft Tree (PAITON_Q4_TREE=1) + COPY16 verifie (PAITON_MS1_ALLOW_COPY16_PC=1)
 #   - --exact-prefill (garde G5 upstream respectee, pas de fuite +0,65 GiB avec --vision)
 #   - --extend-cache ram --host-cache-gib 48 avec --vision (retention 8192 upstream : ~12-13 sessions 140K en RAM)
 #   - --thinking on (reflexion conservee)
@@ -21,7 +21,7 @@ EnvironmentFile=%h/.config/paiton-ms1/api.env
 PodmanArgs=--ipc=host
 PublishPort=192.168.1.199:8000:8000
 Volume=/data/models/paiton/qwen4-35b:/models/cache
-Exec=--weights 3bit --vision --extend-cache ram --host-cache-gib 48 --exact-prefill --thinking on
+Exec=--weights 3bit-lowrefusal --vision --extend-cache ram --host-cache-gib 48 --exact-prefill --thinking on
 
 [Service]
 # Attend la R9700 (boitier OCuLink parfois plus lent que le PC), 3 min max.

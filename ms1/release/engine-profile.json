@@ -117,6 +117,8 @@
    "--max-model-len": "499712",
    "env": {
     "PAITON_FN_STEP_PREP": "1",
+    "PAITON_Q4_TREE": "1",
+    "PAITON_Q4_TREE_MAX_CTX": "0",
     "PAITON_Q4_COPY16": "1"
    },
    "--max-cudagraph-capture-size": "64",
