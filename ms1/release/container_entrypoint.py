@@ -40,7 +40,7 @@ FAST_PREFILL = {
     'set': {'--max-num-batched-tokens': '8192'},
     'environment': {'PAITON_TP_A8': '1', 'PAITON_TP_A8_SH': '1', 'PAITON_Q4_HC_Q8': '1', 'PAITON_HC_Q8_UP': '15', 'PAITON_HC_Q8_CACHE': '2',
                     'PAITON_FN_QSA_ROWS_FAST': '1', 'PAITON_FN_MOE_PREFILL_ROWS': '8192', 'PAITON_FN_GDN_PF_SUB': '1024',
-                    'PYTORCH_ALLOC_CONF': 'max_split_size_mb:256,per_process_memory_fraction:0.95'},
+                    'PYTORCH_ALLOC_CONF': 'max_split_size_mb:256,per_process_memory_fraction:0.98'},
 }
 PREFIX_CACHE = {
     'drop': ['--no-enable-prefix-caching'],
@@ -54,7 +54,7 @@ PREFIX_CACHE = {
 # 19.7 GiB + token embedding 0.95 GiB + the server's processes; --vision adds 1.4-1.5 GiB (2 here, as in the model guide).
 # --low-ram: 4.9 GiB that cannot be reclaimed (processes 3.5 + embedding and staging 1.4); the table's pages in the page
 # cache come on top and are given back under pressure (served at a 16 GiB cap).
-SEATS_PC = 8  # requests at once with --prefix-cache, --extend-cache or the KV pager (gated at 8)
+SEATS_PC = 16  # ms1 fork: allow up to 16 concurrent requests with --prefix-cache / --extend-cache (2,176 batched tokens)
 KV_HOST_MAX = 1046528  # the largest context served with --kv-host (gate G3 at 1,044,438 tokens)
 KV_HOST_TOKEN_BYTES = 12364800 / 1104  # host pool bytes per token past the card (3-bit QSA block of 1,104 tokens)
 RAM_GIB = {'pinned': 25.0, 'low-ram': 5.0}
@@ -217,6 +217,9 @@ def check_gpu(dev=None, sysfs=None):
         dev_dir = _sysfs_device(node, sysfs)
         vendor = (_read(dev_dir / 'vendor') or '').lower()
         device = (_read(dev_dir / 'device') or '').lower()
+        if (vendor, device) == ('0x1002', '0x1586'):
+            # ms1: Strix Halo iGPU stays visible for ROCr init; ROCR_VISIBLE_DEVICES pins the R9700.
+            continue
         if (vendor, device) != R9700_PCI:
             what = _describe_gpu(dev_dir, vendor, device) if vendor and device else 'PCI vendor/device ID not found in sysfs'
             bad.append(f'{node} is {what}')
@@ -704,8 +707,17 @@ def main():
                     help='--extend-cache: size of the disk tier in GiB (default: a quarter of the free space, at most 64)')
     ap.add_argument('--disk-cache-allow-hdd', action='store_true',
                     help='let --extend-cache put its disk tier on a spinning disk (slow resumes)')
+    ap.add_argument('--gpu-memory-utilization', type=float, default=None,
+                    help='ms1 fork: override vLLM --gpu-memory-utilization (0.50 to 0.98; default from engine-profile.json)')
+    ap.add_argument('--prefix-cache-retention-interval', type=bounded('--prefix-cache-retention-interval', 2048, 65536),
+                    default=None,
+                    help='ms1 fork: override --prefix-cache-retention-interval when --prefix-cache is enabled (default 8192)')
     ap.add_argument('--dry-run', action='store_true', help='print the settings and the vLLM command, start nothing')
     a = ap.parse_args()
+    if not a.api_key:
+        a.api_key = os.environ.get('PAITON_API_KEY') or None
+    if a.gpu_memory_utilization is not None and not (0.50 <= a.gpu_memory_utilization <= 0.98):
+        ap.error('--gpu-memory-utilization must be between 0.50 and 0.98')
     if a.extend_cache:  # a prefix-cache hit served from host RAM
         a.prefix_cache = True
         if a.kv != 'fp8' or a.weights.startswith('4bit'):  # gated with 3-bit weights and fp8 pages only
@@ -716,12 +728,9 @@ def main():
             sys.exit('--extend-cache: the disk tier is not part of this release; start with --extend-cache '
                      '(idle conversations go to host RAM, up to --host-cache-gib) and without --disk-cache-dir / '
                      '--disk-cache-gib')
-        if a.vision or a.kv_host is not None:  # not measured together on a card in this release
-            ap.error(f"--extend-cache does not run with {'--vision' if a.vision else '--kv-host'} in this release: "
-                     'remove one of the two')
-    # --prefix-cache keeps the exact path unless --fast-prefill is given (its 2,132-token chunks failed the answer gate);
-    # the KV pager (--kv-host, or a caller variable that installs it) always runs it (G5: --fast-prefill replies changed
-    # when blocks moved to host RAM); --extend-cache installs the same pager: the same rule
+        if a.kv_host is not None:  # kv_pager.py already accounts for VISION_RESERVE, so --vision + --extend-cache is allowed on ms1
+            ap.error('--extend-cache does not run with --kv-host in this release: remove one of the two')
+    # --prefix-cache keeps the exact path unless --fast-prefill is given; ms1 fork also allows explicit --fast-prefill with --extend-cache
     fast_flag = a.fast_prefill  # given by the caller (not the weights' default): the way back is to remove it
     pager = '--kv-host' if a.kv_host is not None else '--extend-cache' if a.extend_cache else pager_env(os.environ)
     a.fast_prefill = a.fast_prefill or (a.weights in fast_default and not a.exact_prefill and not a.prefix_cache
@@ -737,8 +746,8 @@ def main():
             ap.error('--kv-host and --prefix-cache cannot be combined yet: remove one of them')
         if a.kv != 'fp8':  # the host pool pages fp8 token rows only
             ap.error('--kv-host runs with --kv fp8 only (the default): remove --kv bf16 or --kv-host')
-    if fast_flag and pager:
-        ap.error(f'{pager} and --fast-prefill cannot be combined in this release: remove one of them')
+    if fast_flag and a.kv_host is not None:
+        ap.error('--kv-host and --fast-prefill cannot be combined in this release: remove one of them')
     # prefix caching and the KV pager were gated at 8 requests: the 2,132-token step budget holds the drafter rows of 8
     # decoders (more starve a long prompt's prefill), and the pager's card minimum grows with each request (1M at 8)
     seat_flag = '--extend-cache' if a.extend_cache else '--prefix-cache' if a.prefix_cache else pager
@@ -821,6 +830,12 @@ def main():
         args = [x for x in args if x not in PREFIX_CACHE['drop']] + PREFIX_CACHE['add']
         for flag, value in PREFIX_CACHE['set'].items():
             args[args.index(flag) + 1] = value
+        if a.max_num_seqs > 8:
+            args[args.index('--max-num-batched-tokens') + 1] = '2176'
+        if a.prefix_cache_retention_interval is not None:
+            args[args.index('--prefix-cache-retention-interval') + 1] = str(a.prefix_cache_retention_interval)
+    if a.gpu_memory_utilization is not None:
+        args[args.index('--gpu-memory-utilization') + 1] = f'{a.gpu_memory_utilization:.2f}'
     ret = os.environ.get('PAITON_HIB_RETENTION')  # gate knob: a sparser state retention under --extend-cache
     if a.extend_cache and ret:
         args[args.index('--prefix-cache-retention-interval') + 1] = str(int(ret))
@@ -852,18 +867,26 @@ def main():
                              f'{pc_flag}: drop PAITON_FN_QSA_ROWS_FAST or {pc_flag})')
         if env.pop('PAITON_FN_QSA_ROWS_FAST', '0') != '0' and 'PAITON_FN_QSA_ROWS_FAST' not in caller_env:
             print(f'{r8_msg} ({pc_flag}): prompt attention runs the exact rows', flush=True)
-        # the copy window was gated without prefix caching only (80-token blocks, 16-row steps): its rows go with it
-        if caller_env.get('PAITON_Q4_COPY16', '0') not in ('', '0'):
-            raise SystemExit(f'{c16_msg} (PAITON_Q4_COPY16={caller_env["PAITON_Q4_COPY16"]} with {pc_flag}: '
-                             f'drop PAITON_Q4_COPY16 or {pc_flag})')
-        if env.pop('PAITON_Q4_COPY16', '0') != '0':
-            i = args.index('--speculative-config')
-            sc = json.loads(args[i + 1])
-            sc['num_speculative_tokens'] = max(n for *_, n in sc['num_speculative_tokens_per_batch_size'])
-            args[i + 1] = json.dumps(sc)
-            if args.count('--block-size') > (1 if a.prefix_cache else 0):  # the window's 80 first; --prefix-cache's 2,048 stays
+        allow_copy16_pc = os.environ.get('PAITON_MS1_ALLOW_COPY16_PC', '0') == '1' and a.prefix_cache and a.kv_host is None
+        if allow_copy16_pc:
+            # ms1 experimental mode: keep PAITON_Q4_COPY16=1 and 15 spec rows with --prefix-cache (block-size 2048)
+            if args.count('--block-size') > 1:
                 del args[args.index('--block-size'):args.index('--block-size') + 2]
-            print(f"{c16_msg} ({pc_flag}): {sc['num_speculative_tokens']} drafts per step", flush=True)
+            args[args.index('--max-num-batched-tokens') + 1] = '2176'
+            print(f'Paiton ms1 fork: keeping PAITON_Q4_COPY16=1 with {pc_flag} (block-size 2048, batched 2176)', flush=True)
+        else:
+            # the copy window was gated without prefix caching only (80-token blocks, 16-row steps): its rows go with it
+            if caller_env.get('PAITON_Q4_COPY16', '0') not in ('', '0'):
+                raise SystemExit(f'{c16_msg} (PAITON_Q4_COPY16={caller_env["PAITON_Q4_COPY16"]} with {pc_flag}: '
+                                 f'drop PAITON_Q4_COPY16 or {pc_flag})')
+            if env.pop('PAITON_Q4_COPY16', '0') != '0':
+                i = args.index('--speculative-config')
+                sc = json.loads(args[i + 1])
+                sc['num_speculative_tokens'] = max(n for *_, n in sc['num_speculative_tokens_per_batch_size'])
+                args[i + 1] = json.dumps(sc)
+                if args.count('--block-size') > (1 if a.prefix_cache else 0):  # the window's 80 first; --prefix-cache's 2,048 stays
+                    del args[args.index('--block-size'):args.index('--block-size') + 2]
+                print(f"{c16_msg} ({pc_flag}): {sc['num_speculative_tokens']} drafts per step", flush=True)
     overrides = [f'{k}={v} (default {env[k]})' for k, v in sorted(caller_env.items()) if k in env and env[k] != v]
     if overrides:
         print('[paiton.env] caller override: ' + ', '.join(overrides), flush=True)

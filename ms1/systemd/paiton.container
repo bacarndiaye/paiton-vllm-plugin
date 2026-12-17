@@ -1,0 +1,30 @@
+# Paiton ms1 fork (r2.4) : Qwen4-35B-A3B 3bit standard + draft tree + vision + prefix-cache + extend-cache RAM (48 GiB).
+# Port ouvert seulement a ms1x1pro (firewalld) + cle dans ~/.config/paiton-ms1/api.env (PAITON_API_KEY=...).
+[Unit]
+Description=Paiton Qwen4-35B-A3B ms1-fork (R9700 + 48G RAM extend-cache)
+After=network-online.target
+
+[Container]
+Image=localhost/paiton-ms1:r2.4
+ContainerName=paiton
+AddDevice=/dev/kfd
+AddDevice=/dev/dri
+SecurityLabelDisable=true
+# R9700 choisie par son UUID ROCm (ordre et bus PCI peuvent changer au demarrage).
+Environment=ROCR_VISIBLE_DEVICES=GPU-7e0dda6b3a61f397
+Environment=PAITON_MS1_ALLOW_COPY16_PC=1
+EnvironmentFile=%h/.config/paiton-ms1/api.env
+PodmanArgs=--ipc=host
+PublishPort=192.168.1.199:8000:8000
+Volume=/data/models/paiton/qwen4-35b:/models/cache
+Exec=--weights 3bit --vision --extend-cache ram --host-cache-gib 48 --fast-prefill --prefix-cache-retention-interval 4096 --max-num-seqs 12 --gpu-memory-utilization 0.96 --thinking on
+
+[Service]
+# Attend la R9700 (boitier OCuLink parfois plus lent que le PC), 3 min max.
+ExecStartPre=/bin/sh -c 'for i in $(seq 90); do lspci -d 1002:7551 | grep -q . && exit 0; sleep 2; done; exit 1'
+TimeoutStartSec=3600
+Restart=on-failure
+RestartSec=60
+
+[Install]
+WantedBy=default.target

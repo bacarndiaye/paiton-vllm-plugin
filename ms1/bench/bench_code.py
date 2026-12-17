@@ -180,7 +180,7 @@ def make_red_png() -> str:
     return base64.b64encode(png).decode()
 
 
-def run_bench(base_url: str, api_key: str, tag: str, skip_heavy: bool = False) -> dict:
+def run_bench(base_url: str, api_key: str, tag: str, skip_heavy: bool = False, stress_long: bool = False) -> dict:
     m0 = fetch_metrics(base_url)
     results: dict = {"tag": tag, "ts": time.strftime("%Y-%m-%d %H:%M:%S")}
 
@@ -284,6 +284,33 @@ def run_bench(base_url: str, api_key: str, tag: str, skip_heavy: bool = False) -
             "revisit_cached": [r["cached_tokens"] for r in revisit],
         }
 
+    # Long-context multi-session hibernation stress test (6 sessions x ~150K = ~900K tokens > 828K old VRAM cap)
+    if stress_long:
+        def big_ctx(s: int) -> str:
+            return "\n".join(f"// BigSession {s} file {i} unique_salt_{s}_{i}\n{SAMPLE_GO}" for i in range(1, 430))
+
+        t0 = time.perf_counter()
+        p1 = []
+        for s in range(1, 7):
+            p1.append(call_stream(
+                base_url, api_key,
+                [{"role": "system", "content": big_ctx(s)}, {"role": "user", "content": f"Session {s}: return struct Invoice name only."}],
+                32, 0.0, False,
+            ))
+        rev = []
+        for s in (1, 2):
+            rev.append(call_stream(
+                base_url, api_key,
+                [{"role": "system", "content": big_ctx(s)}, {"role": "user", "content": f"Session {s}: list Invoice fields."}],
+                64, 0.0, False,
+            ))
+        results["4b_stress_900k_hibernation"] = {
+            "wall_s": round(time.perf_counter() - t0, 2),
+            "session_prompts": [r["prompt_tokens"] for r in p1],
+            "revisit_ttfts": [r["ttft_s"] for r in rev],
+            "revisit_cached": [r["cached_tokens"] for r in rev],
+        }
+
     # Vision check
     b64 = make_red_png()
     rv = call_stream(
@@ -322,9 +349,10 @@ def main():
     ap.add_argument("--api-key", default=os.environ.get("PAITON_API_KEY", ""))
     ap.add_argument("--tag", default="run")
     ap.add_argument("--skip-heavy", action="store_true")
+    ap.add_argument("--stress-long", action="store_true")
     ap.add_argument("--out", default="")
     args = ap.parse_args()
-    res = run_bench(args.url, args.api_key, args.tag, skip_heavy=args.skip_heavy)
+    res = run_bench(args.url, args.api_key, args.tag, skip_heavy=args.skip_heavy, stress_long=args.stress_long)
     s = json.dumps(res, indent=2)
     print(s)
     if args.out:

@@ -1,0 +1,7 @@
+FROM ghcr.io/eliovp/paiton-vllm-plugin:qwen4-35b-a3b-rocm10-vllm029-20261214-r2.4
+
+LABEL org.opencontainers.image.title="Paiton Qwen4-35B-A3B — ms1 fork (R9700 + 128G RAM)" \
+      org.opencontainers.image.source="https://github.com/bacarndiaye/paiton-vllm-plugin"
+
+COPY ms1/release/container_entrypoint.py /opt/paiton/release/container_entrypoint.py
+COPY ms1/release/engine-profile.json /opt/paiton/release/engine-profile.json
