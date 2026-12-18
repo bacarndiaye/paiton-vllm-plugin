@@ -19,14 +19,16 @@ if [ ! -f "${HOME}/.config/paiton-ms1/api.env" ]; then
     exit 1
 fi
 
-echo "=== 4. Installing Quadlet paiton.container & restarting paiton.service ==="
-mkdir -p "${HOME}/.config/containers/systemd"
+echo "=== 4. Installing Quadlet paiton.container + HSA watchdog & restarting paiton.service ==="
+mkdir -p "${HOME}/.config/containers/systemd" "${HOME}/.config/systemd/user"
 if [ -f "${HOME}/.config/containers/systemd/paiton.container" ]; then
     cp -a "${HOME}/.config/containers/systemd/paiton.container" \
           "${HOME}/.config/containers/systemd/paiton.container.bak-$(date +%Y%m%d-%H%M%S)"
 fi
 install -m 0600 "${REPO_ROOT}/ms1/systemd/paiton.container" "${HOME}/.config/containers/systemd/paiton.container"
+install -m 0644 "${REPO_ROOT}/ms1/systemd/paiton-hsa-watch.service" "${HOME}/.config/systemd/user/paiton-hsa-watch.service"
 systemctl --user daemon-reload
+systemctl --user enable --now paiton-hsa-watch.service
 systemctl --user restart paiton.service
 echo "=== 5. Waiting for health on 192.168.1.199:8000 ==="
 for i in $(seq 1 180); do

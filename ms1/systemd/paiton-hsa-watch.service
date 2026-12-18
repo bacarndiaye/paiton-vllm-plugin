@@ -1,0 +1,12 @@
+[Unit]
+Description=Watchdog Paiton sur erreurs GPU HSA silencieuses (ms1)
+After=paiton.service
+
+[Service]
+Type=simple
+ExecStart=/bin/sh -c 'journalctl --user -u paiton.service -f -n0 | grep -m1 -E "HSA_STATUS_ERROR|Queue error" && systemctl --user restart paiton.service'
+Restart=always
+RestartSec=15
+
+[Install]
+WantedBy=default.target

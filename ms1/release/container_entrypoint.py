@@ -831,8 +831,6 @@ def main():
         args = [x for x in args if x not in PREFIX_CACHE['drop']] + PREFIX_CACHE['add']
         for flag, value in PREFIX_CACHE['set'].items():
             args[args.index(flag) + 1] = value
-        if a.max_num_seqs > 8:
-            args[args.index('--max-num-batched-tokens') + 1] = '2176'
         if a.prefix_cache_retention_interval is not None:
             args[args.index('--prefix-cache-retention-interval') + 1] = str(a.prefix_cache_retention_interval)
     if a.gpu_memory_utilization is not None:
@@ -868,26 +866,18 @@ def main():
                              f'{pc_flag}: drop PAITON_FN_QSA_ROWS_FAST or {pc_flag})')
         if env.pop('PAITON_FN_QSA_ROWS_FAST', '0') != '0' and 'PAITON_FN_QSA_ROWS_FAST' not in caller_env:
             print(f'{r8_msg} ({pc_flag}): prompt attention runs the exact rows', flush=True)
-        allow_copy16_pc = os.environ.get('PAITON_MS1_ALLOW_COPY16_PC', '0') == '1' and a.prefix_cache and a.kv_host is None
-        if allow_copy16_pc:
-            # ms1 experimental mode: keep PAITON_Q4_COPY16=1 and 15 spec rows with --prefix-cache (block-size 2048)
-            if args.count('--block-size') > 1:
+        # the copy window was gated without prefix caching only (80-token blocks, 16-row steps): its rows go with it
+        if caller_env.get('PAITON_Q4_COPY16', '0') not in ('', '0'):
+            raise SystemExit(f'{c16_msg} (PAITON_Q4_COPY16={caller_env["PAITON_Q4_COPY16"]} with {pc_flag}: '
+                             f'drop PAITON_Q4_COPY16 or {pc_flag})')
+        if env.pop('PAITON_Q4_COPY16', '0') != '0':
+            i = args.index('--speculative-config')
+            sc = json.loads(args[i + 1])
+            sc['num_speculative_tokens'] = max(n for *_, n in sc['num_speculative_tokens_per_batch_size'])
+            args[i + 1] = json.dumps(sc)
+            if args.count('--block-size') > (1 if a.prefix_cache else 0):  # the window's 80 first; --prefix-cache's 2,048 stays
                 del args[args.index('--block-size'):args.index('--block-size') + 2]
-            args[args.index('--max-num-batched-tokens') + 1] = '2176'
-            print(f'Paiton ms1 fork: keeping PAITON_Q4_COPY16=1 with {pc_flag} (block-size 2048, batched 2176)', flush=True)
-        else:
-            # the copy window was gated without prefix caching only (80-token blocks, 16-row steps): its rows go with it
-            if caller_env.get('PAITON_Q4_COPY16', '0') not in ('', '0'):
-                raise SystemExit(f'{c16_msg} (PAITON_Q4_COPY16={caller_env["PAITON_Q4_COPY16"]} with {pc_flag}: '
-                                 f'drop PAITON_Q4_COPY16 or {pc_flag})')
-            if env.pop('PAITON_Q4_COPY16', '0') != '0':
-                i = args.index('--speculative-config')
-                sc = json.loads(args[i + 1])
-                sc['num_speculative_tokens'] = max(n for *_, n in sc['num_speculative_tokens_per_batch_size'])
-                args[i + 1] = json.dumps(sc)
-                if args.count('--block-size') > (1 if a.prefix_cache else 0):  # the window's 80 first; --prefix-cache's 2,048 stays
-                    del args[args.index('--block-size'):args.index('--block-size') + 2]
-                print(f"{c16_msg} ({pc_flag}): {sc['num_speculative_tokens']} drafts per step", flush=True)
+            print(f"{c16_msg} ({pc_flag}): {sc['num_speculative_tokens']} drafts per step", flush=True)
     overrides = [f'{k}={v} (default {env[k]})' for k, v in sorted(caller_env.items()) if k in env and env[k] != v]
     if overrides:
         print('[paiton.env] caller override: ' + ', '.join(overrides), flush=True)
