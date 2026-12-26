@@ -2,7 +2,7 @@
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-IMAGE_TAG="${IMAGE_TAG:-localhost/paiton-ms1:r2.4}"
+IMAGE_TAG="${IMAGE_TAG:-localhost/paiton-ms1:r2.6}"
 
 echo "=== 1. Building ${IMAGE_TAG} from ${REPO_ROOT} ==="
 podman build -f "${REPO_ROOT}/ms1/Containerfile" -t "${IMAGE_TAG}" "${REPO_ROOT}"

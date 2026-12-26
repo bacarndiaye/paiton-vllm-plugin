@@ -1,16 +1,16 @@
-# Paiton ms1 fork (r2.4) — config production stabilisee (validee avec Opus 5.5) :
+# Paiton ms1 fork (r2.6) — config production stabilisee (validee avec Opus 5.5) :
 #   - 3bit-lowrefusal (non censure) + Draft Tree (PAITON_Q4_TREE=1), sans COPY16 (7 drafts, QSA ring 16)
 #   - --exact-prefill (garde G5 upstream respectee, pas de fuite +0,65 GiB avec --vision)
 #   - --extend-cache ram --host-cache-gib 12 (<1024 pages -> noyaux rapides + 36 GiB RAM rendus a tresogo-llm)
-#   - --max-num-seqs 4 (4 x 158K tient sur la R9700 -> fin du thrashing PCIe Gen3 x4)
+#   - --max-num-seqs 8 (requis pour activer le Draft Tree : buffers n-gram 8 lignes ; plafonner la concurrence client/LiteLLM a 4-6)
 #   - --vision + --thinking on, marges VRAM upstream (0.92, headroom 1024 MiB)
 #   - Repli instantane Draft Tree si erreur HSA : ajouter Environment=PAITON_Q4_TREE=0
 [Unit]
-Description=Paiton Qwen4-35B-A3B ms1-fork (R9700 + 12G RAM extend-cache, 4 seqs)
+Description=Paiton Qwen4-35B-A3B ms1-fork r2.6 (R9700 + 12G RAM extend-cache, 8 seqs + Draft Tree)
 After=network-online.target
 
 [Container]
-Image=localhost/paiton-ms1:r2.4
+Image=localhost/paiton-ms1:r2.6
 ContainerName=paiton
 AddDevice=/dev/kfd
 AddDevice=/dev/dri
@@ -18,10 +18,10 @@ SecurityLabelDisable=true
 # R9700 choisie par son UUID ROCm (ordre et bus PCI peuvent changer au demarrage).
 Environment=ROCR_VISIBLE_DEVICES=GPU-7e0dda6b3a61f397
 EnvironmentFile=%h/.config/paiton-ms1/api.env
-PodmanArgs=--ipc=host
+PodmanArgs=--ipc=host --ulimit core=0
 PublishPort=192.168.1.199:8000:8000
 Volume=/data/models/paiton/qwen4-35b:/models/cache
-Exec=--weights 3bit-lowrefusal --vision --extend-cache ram --host-cache-gib 12 --exact-prefill --thinking on --max-num-seqs 4
+Exec=--weights 3bit-lowrefusal --vision --extend-cache ram --host-cache-gib 12 --exact-prefill --thinking on --max-num-seqs 8
 
 [Service]
 # Attend la R9700 (boitier OCuLink parfois plus lent que le PC), 3 min max.

@@ -33,6 +33,7 @@ WRONG_GPU_EXIT = 78  # distinct from argparse (2) and generic startup errors (1)
 VIEW = Path('/models/view')  # the weight repo's config.json names this folder (quantization_config.view_dir)
 READY = Path('/tmp/paiton-ready')
 VISION = HERE / 'vision'  # --vision: settings (vision.json) and the image processor files the weight repos do not carry
+TP2_PROFILE = 'engine-profile-tp2.json'  # what --tp 2 changes in engine-profile.json; without --tp 2 it is not read
 SEED = '/opt/paiton/cache-seed'  # compile caches of the default commands, one folder per weight set
 # --prefix-cache (opt-in): exact prefix caching in vLLM's align mode. One step budget for every --max-num-seqs up to 8
 # (2,048 + the drafter rows of 8 requests): one compile range and one seed; prompt chunks stay on 2,048 boundaries.
@@ -54,7 +55,7 @@ PREFIX_CACHE = {
 # 19.7 GiB + token embedding 0.95 GiB + the server's processes; --vision adds 1.4-1.5 GiB (2 here, as in the model guide).
 # --low-ram: 4.9 GiB that cannot be reclaimed (processes 3.5 + embedding and staging 1.4); the table's pages in the page
 # cache come on top and are given back under pressure (served at a 16 GiB cap).
-SEATS_PC = 8  # requests at once with --prefix-cache, --extend-cache or the KV pager (gated at 8 to prevent prefill starvation)
+SEATS_PC = 8  # requests at once with --prefix-cache, --extend-cache or the KV pager (gated at 8)
 KV_HOST_MAX = 1046528  # the largest context served with --kv-host (gate G3 at 1,044,438 tokens)
 KV_HOST_TOKEN_BYTES = 12364800 / 1104  # host pool bytes per token past the card (3-bit QSA block of 1,104 tokens)
 RAM_GIB = {'pinned': 25.0, 'low-ram': 5.0}
@@ -247,9 +248,10 @@ def runtime_cache(cache, weights, kv, default_kv, dry_run):
     starts a new folder empty and never replaces one."""
     folder = cache / 'runtime' / f'{weights}-{kv}'
     root = Path(os.environ.get('PAITON_CACHE_SEED', SEED))
-    seed = root / weights
-    use_seed = kv == default_kv and os.environ.get('PAITON_CACHE_SEED') != 'off' and seed.is_dir()
-    sid = seed_id(root, weights) if use_seed else None
+    name = weights if kv == default_kv else folder.name  # another KV format: its own seed folder if one ships (fp8-kv3)
+    seed = root / name
+    use_seed = os.environ.get('PAITON_CACHE_SEED') != 'off' and seed.is_dir()
+    sid = seed_id(root, name) if use_seed else None
     state = 'warm' if folder.exists() else 'empty'
     if state == 'empty' and use_seed:
         state = 'seeded'
@@ -686,11 +688,14 @@ def main():
                     help='opt-in for hosts with less free RAM: the 19.7 GiB n-gram table stays in a file in --cache '
                          '(written once) and is read through the page cache instead of being pinned in RAM; decode is about '
                          '6 %% slower and long prompts about 30 %% slower while table rows come from disk')
-    ap.add_argument('--kv-host', metavar='auto|GiB',
-                    help='opt-in: KV blocks that do not fit on the card go to pinned host RAM (auto: '
-                         'sized for one request of --max-model-len; without --max-model-len the largest context this host holds, '
-                         'up to %s), allowing --max-model-len up to %s; the prompt runs the exact path (not with '
-                         '--fast-prefill in this release)' % (f'{KV_HOST_MAX:,}', f'{KV_HOST_MAX:,}'))
+    ap.add_argument('--kv-host', metavar='auto|fp8|GiB',
+                    help='opt-in long context: --max-model-len up to %s, also its default with --kv-host; the prompt runs the exact path (not '
+                         'with --fast-prefill or --extend-cache in this release). auto: the 10 attention layers keep their '
+                         'KV cache on the card in 3 bits (3-bit K and V, 196 bytes per token and KV head '
+                         'instead of 528), about twice the KV tokens of fp8, lossy, no host RAM. fp8: fp8 KV, and KV '
+                         'blocks that do not fit on the card go to pinned host RAM, sized for one request of '
+                         '--max-model-len (without --max-model-len the largest context this host holds). GiB: fp8 KV '
+                         'with a host pool of that size (without --max-model-len the largest context it holds)' % f'{KV_HOST_MAX:,}')
     ap.add_argument('--extend-cache', nargs='?', const='auto', choices=('auto', 'ram', 'disk'),
                     help='opt-in session hibernation (sets --prefix-cache): conversations nobody is waiting on leave the '
                          'card and the next turn resumes them as a cache hit, exact. ram: to pinned host RAM, what the '
@@ -713,11 +718,41 @@ def main():
                     default=None,
                     help='ms1 fork: override --prefix-cache-retention-interval when --prefix-cache is enabled (default 8192)')
     ap.add_argument('--dry-run', action='store_true', help='print the settings and the vLLM command, start nothing')
+    ap.add_argument('--tp', type=int, choices=(1, 2), default=1,
+                    help='2: one server on two R9700s (pass both cards to the container); 3bit and 4bit, with its own '
+                         'lossy prompt path and no other mode flag')
     a = ap.parse_args()
     if not a.api_key:
         a.api_key = os.environ.get('PAITON_API_KEY') or None
     if a.gpu_memory_utilization is not None and not (0.50 <= a.gpu_memory_utilization <= 0.98):
         ap.error('--gpu-memory-utilization must be between 0.50 and 0.98')
+    kv_host_arg = a.kv_host  # as given, for the settings line
+    # --kv-host auto: the 3-bit KV cache on the card (no pager); --kv-host fp8 is the r2.4 --kv-host auto (fp8 + host pool)
+    a.kv3 = a.kv_host == 'auto'
+    a.kv_host = None if a.kv3 else 'auto' if a.kv_host == 'fp8' else a.kv_host
+    tp2 = None
+    if a.tp == 2:  # tensor parallel over two cards: its own libraries, plugin files and settings (engine-profile-tp2.json)
+        if not (HERE / TP2_PROFILE).is_file():
+            ap.error('--tp 2: this image has no two-card files')
+        tp2 = json.loads((HERE / TP2_PROFILE).read_text())
+        if a.fast_prefill:
+            ap.error('--tp 2 reads prompts on its own fast path: remove --fast-prefill')
+        for on, flag in ((a.exact_prefill, '--exact-prefill'), (a.prefix_cache, '--prefix-cache'),
+                         (a.extend_cache, '--extend-cache'), (kv_host_arg is not None, '--kv-host'),
+                         (a.vision, '--vision'), (a.low_ram, '--low-ram'), (a.kv != 'fp8', f'--kv {a.kv}'),
+                         (a.weights not in tp2['per_weights'], f'--weights {a.weights}')):
+            if on:  # none of these is measured on two cards
+                ap.error(f'--tp 2 does not run with {flag} yet: start one server per card for it')
+    if a.kv3:  # gated on the card's exact prompt path only
+        for on, flag in ((a.fast_prefill, '--fast-prefill'), (a.extend_cache, '--extend-cache'),
+                         (a.kv != 'fp8', f'--kv {a.kv}')):
+            if on:
+                ap.error(f'--kv-host auto does not run with {flag} yet (no packed path for it): remove one of the two')
+        if a.prefix_cache:  # as r2.4: vLLM refuses the retention interval with the 3-bit pages' scheduler block
+            ap.error('--kv-host and --prefix-cache cannot be combined yet: remove one of them')
+        if pager_env(os.environ):
+            ap.error(f'--kv-host auto does not run with the KV pager ({pager_env(os.environ)}): unset it, or use '
+                     '--kv-host fp8')
     if a.extend_cache:  # a prefix-cache hit served from host RAM
         a.prefix_cache = True
         if a.kv != 'fp8' or a.weights.startswith('4bit'):  # gated with 3-bit weights and fp8 pages only
@@ -731,11 +766,12 @@ def main():
         if a.kv_host is not None:  # kv_pager.py already accounts for VISION_RESERVE, so --vision + --extend-cache is allowed on ms1
             ap.error('--extend-cache does not run with --kv-host in this release: remove one of the two')
     # --prefix-cache keeps the exact path unless --fast-prefill is given (its 2,132-token chunks failed the answer gate);
-    # the KV pager (--kv-host / --extend-cache) ALWAYS enforces exact prefill (upstream G5 guard: replies changed when blocks moved to host RAM)
+    # the KV pager (--kv-host, or a caller variable that installs it) always runs it (G5: --fast-prefill replies changed
+    # when blocks moved to host RAM); --extend-cache installs the same pager: the same rule
     fast_flag = a.fast_prefill  # given by the caller (not the weights' default): the way back is to remove it
     pager = '--kv-host' if a.kv_host is not None else '--extend-cache' if a.extend_cache else pager_env(os.environ)
     a.fast_prefill = a.fast_prefill or (a.weights in fast_default and not a.exact_prefill and not a.prefix_cache
-                                        and not pager)
+                                        and not pager and not a.kv3 and a.tp == 1)
     if a.kv_host is not None:  # thin alias of PAITON_FN_KV_HOST_GIB
         if a.kv_host != 'auto':
             try:
@@ -748,7 +784,7 @@ def main():
         if a.kv != 'fp8':  # the host pool pages fp8 token rows only
             ap.error('--kv-host runs with --kv fp8 only (the default): remove --kv bf16 or --kv-host')
     if fast_flag and pager:
-        ap.error(f'{pager} and --fast-prefill cannot be combined in this release (G5 exactness guard): remove one of them')
+        ap.error(f'{pager} and --fast-prefill cannot be combined in this release: remove one of them')
     # prefix caching and the KV pager were gated at 8 requests: the 2,132-token step budget holds the drafter rows of 8
     # decoders (more starve a long prompt's prefill), and the pager's card minimum grows with each request (1M at 8)
     seat_flag = '--extend-cache' if a.extend_cache else '--prefix-cache' if a.prefix_cache else pager
@@ -767,13 +803,13 @@ def main():
             if a.weights in v:
                 v[a.weights] = min(v[a.weights], limits[a.weights])
     card_cap = kv_limits.get(a.kv, {}).get(a.weights, limits[a.weights])
-    fit_floor = None  # --kv-host auto without a length: the largest context this host holds, at least the card default
-    if a.max_model_len is None and a.kv_host == 'auto':
-        fit_floor = card_cap
+    fit_floor = None  # --kv-host fp8 / GiB without a length: the largest context this host holds, at least the card default
+    if a.max_model_len is None and (a.kv_host is not None or a.kv3):  # every --kv-host: 1,046,528 unless given
+        fit_floor = card_cap if a.kv_host is not None else None  # the 3-bit cache holds it on the card: nothing to fit
         a.max_model_len = KV_HOST_MAX
     elif a.max_model_len is None:  # 16-bit KV pages hold about half: their own default; an explicit value always wins
         a.max_model_len = card_cap
-    elif a.max_model_len > (cap := KV_HOST_MAX if a.kv_host is not None else card_cap):
+    elif a.max_model_len > (cap := KV_HOST_MAX if a.kv_host is not None or a.kv3 else card_cap):
         ap.error(f'--max-model-len must be between 4,096 and {cap:,} with {a.weights} weights'
                  + (f' and --kv {a.kv}' if a.kv != profile['kv_default'] else '')
                  + ' (validated range'
@@ -795,7 +831,7 @@ def main():
             return
     view = build_view(repo, a.vision) if repo is not None and not a.dry_run else VIEW
     # --kv-host auto: at most the tokens past the validated card range go to host RAM (the card often holds more)
-    pool = (0.0 if a.kv_host is None or fit_floor is not None else float(a.kv_host) if a.kv_host != 'auto'
+    pool = (0.0 if a.kv_host is None or fit_floor is not None and a.kv_host == 'auto' else float(a.kv_host) if a.kv_host != 'auto'
             else max(0, a.max_model_len - limits[a.weights]) * KV_HOST_TOKEN_BYTES / 2**30)
     have_ram = host_ram_gib()
     if line := ram_check(a.low_ram, a.vision, have_ram, pool):
@@ -803,7 +839,7 @@ def main():
     elif fit_floor is not None and not a.low_ram and have_ram is not None:
         full_pool = max(0, KV_HOST_MAX - limits[a.weights]) * KV_HOST_TOKEN_BYTES / 2**30
         if have_ram < RAM_GIB['pinned'] + (VISION_RAM_GIB if a.vision else 0) + full_pool:
-            print(f'[paiton.ram] {have_ram:.1f} GiB of host RAM free; --kv-host auto will fit context to this host '
+            print(f'[paiton.ram] {have_ram:.1f} GiB of host RAM free; --kv-host {kv_host_arg} will fit context to this host '
                   '(add --low-ram to free ~20 GiB for a larger host KV pool)', flush=True)
     ple_raw = a.cache / 'ple-raw'
     if a.low_ram and not a.dry_run:
@@ -811,6 +847,8 @@ def main():
 
     args = list(profile['arguments'])
     pw = {k: v for k, v in profile['per_weights'][a.weights].items() if k != 'env'}
+    if tp2:  # flags the two-card start replaces or adds, in the profile's own order
+        pw = {**tp2['arguments'], **pw, **{k: v for k, v in tp2['per_weights'][a.weights].items() if k != 'env'}}
     for flag, value in (*pw.items(),  # draft count and context are tuned per weight set
                         ('--max-model-len', a.max_model_len), ('--max-num-seqs', a.max_num_seqs)):
         if flag in args:
@@ -840,11 +878,18 @@ def main():
         args[args.index('--prefix-cache-retention-interval') + 1] = str(int(ret))
     if a.thinking == 'off':
         args += ['--default-chat-template-kwargs', json.dumps({'enable_thinking': False})]
+    if a.tp == 2:
+        args[args.index('--tensor-parallel-size') + 1] = '2'
     args += ['--host', a.host, '--port', str(a.port)]
     if a.api_key:
         args += ['--api-key', a.api_key]
     env = dict(profile['environment'], **profile['kv_modes'][a.kv],
                **profile['per_weights'][a.weights].get('env', {}))
+    if tp2:  # the two-card libraries, plugin tree and prompt path; the all-reduce over peer memory with receive slots
+        # of one prefill step, so a step's rows go in one launch
+        env.update(tp2['environment'], **tp2['per_weights'][a.weights].get('env', {}))
+        env.update(PAITON_TP_NATIVE_AR='1', PAITON_TP_AR_MAX_ROWS=args[args.index('--max-num-batched-tokens') + 1])
+        tp2_site = env.pop('PYTHONPATH')  # joined with the image's or the caller's own after the caller's variables
     if a.fast_prefill:
         env.update(FAST_PREFILL['environment'])
     if a.prefix_cache:
@@ -882,10 +927,16 @@ def main():
     if overrides:
         print('[paiton.env] caller override: ' + ', '.join(overrides), flush=True)
     env.update(caller_env)
+    if tp2:  # the two-card plugin tree in front: the image sets PYTHONPATH itself, which would replace it
+        env['PYTHONPATH'] = os.pathsep.join([tp2_site, *(d for d in env.get('PYTHONPATH', '').split(os.pathsep)
+                                                         if d and d != tp2_site)])
     # Explicit CLI flags, runtime cache paths, and offline flags always win over inherited env.
     # a set that runs another set's command (low-refusal) shares its compile cache: the seed embeds its folder path
-    env.update(runtime_cache(a.cache, profile.get('cache_as', {}).get(a.weights, a.weights), a.kv, profile['kv_default'],
+    env.update(runtime_cache(a.cache, profile.get('cache_as', {}).get(a.weights, a.weights),
+                             f'{a.kv}-kv3' if a.kv3 else f'{a.kv}-tp2' if tp2 else a.kv, profile['kv_default'],
                              a.dry_run))
+    if a.kv3:  # read by flashnext/qsa_native.py: QSA KV spec of 196-byte slots and paged fmt 4 in fn_mixers
+        env.update(PAITON_FN_QSA_KV_OVERRIDE='kv3c')
     if a.vision:  # the plugin that keeps the vision tower native, and the pixel cap in every server process
         env.update(vis['environment'], PAITON_FN_VISION_MAX_PIXELS=str(pixels),
                    VLLM_PLUGINS=','.join([env['VLLM_PLUGINS'], *vis['plugins']]))
@@ -911,7 +962,9 @@ def main():
     settings = {'weights': a.weights, 'kv': a.kv, 'max_model_len': a.max_model_len,
                 'max_num_seqs': a.max_num_seqs, 'thinking_default': a.thinking, 'drafter': 'Paiton-Q4-35B-Draft',
                 **({'low_ram': True} if a.low_ram else {}),
-                **({'kv_host': a.kv_host} if a.kv_host is not None else {}),
+                **({'tp': 2} if a.tp == 2 else {}),
+                **({'kv_host': kv_host_arg} if kv_host_arg is not None else {}),
+                **({'kv_cache': 'kv3'} if a.kv3 else {}),
                 'vision': {'max_pixels': pixels, 'max_images_per_request': vis['max_images_per_request']} if a.vision else False,
                 **({'fast_prefill': 'on (lossy)', 'hc_q8_up': int(env['PAITON_HC_Q8_UP'])} if a.fast_prefill else {}),
                 **({'prefix_cache': 'on'} if a.prefix_cache else {}),
@@ -932,6 +985,11 @@ def main():
         pf_line = f'exact: prompt chunks of {chunk:,} tokens (exact default with --prefix-cache)'
     elif pager:
         pf_line = f'exact: prompt chunks of {chunk:,} tokens ({pager} runs the exact path in this release)'
+    elif a.kv3:
+        pf_line = f'exact: prompt chunks of {chunk:,} tokens (--kv-host auto runs the exact path)'
+    elif tp2:
+        pf_line = (f'two cards: 8-bit activations in the prompt matrix products and on the exchange between the cards, '
+                   f'prompt chunks of {chunk:,} tokens, lossy')
     else:
         pf_line = f'exact: prompt chunks of {chunk:,} tokens; --fast-prefill switches to the faster, lossy path'
     print('Paiton Qwen4-35B-A3B: prefill ' + pf_line, flush=True)
@@ -939,6 +997,9 @@ def main():
         print('Paiton Qwen4-35B-A3B: --prefix-cache is on: exact cache hits in blocks of 2,048 tokens; the KV cache is '
               'about 11 % smaller, and a long prompt next to running requests gets its first token a little later '
               '(up to 1.32x of its time alone, 1.28x without the flag)', flush=True)
+    if a.kv3:
+        print('Paiton Qwen4-35B-A3B: --kv-host auto (lossy): 3-bit KV cache on the card, no host pool, '
+              'PAITON_FN_QSA_KV_OVERRIDE=kv3c', flush=True)
     if a.dry_run:
         print(shlex.join(command))
         return
